@@ -1,0 +1,13 @@
+data/
+weights/
+checkpoints/
+reports/*.geojson
+*.tif
+*.tiff
+*.pth
+*.safetensors
+*.onnx
+*.engine
+__pycache__/
+.venv/
+.env
