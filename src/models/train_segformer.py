@@ -1,6 +1,8 @@
+import argparse
 import json
 import math
 import random
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -9,39 +11,14 @@ import rasterio
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader, Dataset
 from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-MANIFEST_CSV = "tiles_manifest.csv"
-OUTPUT_DIR = Path("checkpoints/segformer_b2_greenscape")
-
-MODEL_NAME = "nvidia/segformer-b2-finetuned-ade-512-512"
-NUM_CLASSES = 3
-IGNORE_INDEX = 255  # Use 255 in masks for unlabeled/nodata borders
-
-CLASS_NAMES = {
-    0: "background",
-    1: "grassland",
-    2: "tall_vegetation",
-}
-
-# Tune class weights from training pixel frequencies if tall_vegetation is rare
-CLASS_WEIGHTS = [0.7, 1.1, 1.6]
-DICE_WEIGHT = 0.5          # Total loss = (1 - DICE_WEIGHT) * CE + DICE_WEIGHT * SoftDice
-
-IMAGE_SIZE = 512
-BATCH_SIZE = 8
-EPOCHS = 30
-LR = 6e-5
-WEIGHT_DECAY = 1e-2
-VAL_REGION_FRACTION = 0.2
-SEED = 42
-NUM_WORKERS = 4
-USE_AMP = True
+from src.utils.config import load_config
 
 
 def seed_everything(seed: int) -> None:
@@ -54,9 +31,16 @@ def seed_everything(seed: int) -> None:
 class GeoSegmentationDataset(Dataset):
     """Loads RGB + mask tiles with spatial-safe geometric & radiometric augmentations."""
 
-    def __init__(self, df: pd.DataFrame, image_size: int = 512, is_train: bool = True):
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        image_size: int = 512,
+        ignore_index: int = 255,
+        is_train: bool = True,
+    ):
         self.df = df.reset_index(drop=True)
         self.image_size = image_size
+        self.ignore_index = ignore_index
         self.is_train = is_train
 
     def __len__(self) -> int:
@@ -83,7 +67,12 @@ class GeoSegmentationDataset(Dataset):
             pad_h = max(0, th - h)
             pad_w = max(0, tw - w)
             img = np.pad(img, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
-            mask = np.pad(mask, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=IGNORE_INDEX)
+            mask = np.pad(
+                mask,
+                ((0, pad_h), (0, pad_w)),
+                mode="constant",
+                constant_values=self.ignore_index,
+            )
             h, w, _ = img.shape
 
         top = random.randint(0, h - th)
@@ -99,7 +88,7 @@ class GeoSegmentationDataset(Dataset):
                 mask,
                 ((0, max(0, th - h)), (0, max(0, tw - w))),
                 mode="constant",
-                constant_values=IGNORE_INDEX,
+                constant_values=self.ignore_index,
             )[:th, :tw]
         return img, mask
 
@@ -191,8 +180,31 @@ def split_by_region(df: pd.DataFrame, val_fraction: float, seed: int):
     return train_df, val_df
 
 
+def resolve_train_val_split(
+    df: pd.DataFrame,
+    val_fraction: float,
+    seed: int,
+    val_fold: int | None = None,
+):
+    """Use precomputed fold/split columns if present, else group by region."""
+    if val_fold is not None and "fold" in df.columns:
+        val_df = df[df["fold"].astype(int) == int(val_fold)]
+        train_df = df[df["fold"].astype(int) != int(val_fold)]
+        if len(train_df) > 0 and len(val_df) > 0:
+            return train_df, val_df
+
+    if "split" in df.columns:
+        splits = df["split"].astype(str).str.lower()
+        val_df = df[splits == "val"]
+        train_df = df[splits == "train"]
+        if len(train_df) > 0 and len(val_df) > 0:
+            return train_df, val_df
+
+    return split_by_region(df, val_fraction, seed)
+
+
 @torch.inference_mode()
-def evaluate(model, loader, device, num_classes: int, ignore_index: int):
+def evaluate(model, loader, device, num_classes: int, ignore_index: int, class_names: dict[int, str]):
     model.eval()
     conf_mat = torch.zeros((num_classes, num_classes), dtype=torch.int64, device=device)
 
@@ -214,54 +226,115 @@ def evaluate(model, loader, device, num_classes: int, ignore_index: int):
     tp = np.diag(cm).astype(np.float64)
     fp = cm.sum(axis=0) - tp
     fn = cm.sum(axis=1) - tp
-    denom = tp + fp + fn
-    iou = np.where(denom > 0, tp / np.maximum(denom, 1e-8), np.nan)
+
+    iou_denom = tp + fp + fn
+    iou = np.where(iou_denom > 0, tp / np.maximum(iou_denom, 1e-8), np.nan)
     miou = float(np.nanmean(iou))
-    per_class = {CLASS_NAMES.get(i, str(i)): (None if np.isnan(iou[i]) else round(float(iou[i]), 4)) for i in range(num_classes)}
-    return miou, per_class
+
+    f1_denom = 2.0 * tp + fp + fn
+    f1 = np.where(f1_denom > 0, (2.0 * tp) / np.maximum(f1_denom, 1e-8), np.nan)
+    macro_f1 = float(np.nanmean(f1))
+
+    per_class_iou = {
+        class_names.get(i, str(i)): (None if np.isnan(iou[i]) else round(float(iou[i]), 4))
+        for i in range(num_classes)
+    }
+    per_class_f1 = {
+        class_names.get(i, str(i)): (None if np.isnan(f1[i]) else round(float(f1[i]), 4))
+        for i in range(num_classes)
+    }
+    return miou, per_class_iou, macro_f1, per_class_f1
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train SegFormer for GreenScape vegetation segmentation.")
+    parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to YAML config.")
+    parser.add_argument("--manifest", type=str, default=None, help="Override manifest CSV path.")
+    parser.add_argument("--output-dir", type=str, default=None, help="Override checkpoint output directory.")
+    parser.add_argument("--backbone", type=str, default=None, help="Override pretrained SegFormer backbone.")
+    parser.add_argument("--epochs", type=int, default=None, help="Override number of training epochs.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override batch size.")
+    parser.add_argument("--lr", type=float, default=None, help="Override learning rate.")
+    parser.add_argument("--seed", type=int, default=None, help="Override random seed.")
+    parser.add_argument("--val-fold", type=int, default=None, help="Override validation fold index.")
+    return parser.parse_args()
 
 
 def main():
-    seed_everything(SEED)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    cfg = load_config(args.config)
+
+    seed = args.seed if args.seed is not None else int(cfg["project"]["seed"])
+    seed_everything(seed)
+
+    classes_cfg = cfg["classes"]
+    num_classes = int(classes_cfg["num_classes"])
+    ignore_index = int(classes_cfg["ignore_index"])
+    class_names = {int(k): str(v) for k, v in classes_cfg["id2label"].items()}
+
+    data_cfg = cfg["data"]
+    manifest_csv = args.manifest or data_cfg["manifest_csv"]
+    val_region_fraction = float(data_cfg["val_region_fraction"])
+    val_fold = args.val_fold if args.val_fold is not None else data_cfg.get("val_fold")
+    image_size = int(data_cfg["image_size"])
+    num_workers = int(data_cfg["num_workers"])
+
+    model_cfg = cfg["model"]
+    model_name = args.backbone or model_cfg["backbone"]
+    output_dir = Path(args.output_dir or model_cfg["checkpoint_dir"])
+
+    train_cfg = cfg["train"]
+    batch_size = args.batch_size if args.batch_size is not None else int(train_cfg["batch_size"])
+    epochs = args.epochs if args.epochs is not None else int(train_cfg["epochs"])
+    lr = args.lr if args.lr is not None else float(train_cfg["lr"])
+    weight_decay = float(train_cfg["weight_decay"])
+    class_weights = [float(w) for w in train_cfg["class_weights"]]
+    dice_weight = float(train_cfg["dice_weight"])
+    use_amp = bool(train_cfg["use_amp"])
+    grad_clip_norm = float(train_cfg.get("grad_clip_norm", 1.0))
+    min_lr_ratio = float(train_cfg.get("min_lr_ratio", 0.05))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    df = pd.read_csv(MANIFEST_CSV)
-    train_df, val_df = split_by_region(df, VAL_REGION_FRACTION, SEED)
-    print(f"Train tiles: {len(train_df)} | Val tiles: {len(val_df)} | Val regions: {sorted(val_df['region'].unique())}")
+    df = pd.read_csv(manifest_csv)
+    train_df, val_df = resolve_train_val_split(df, val_region_fraction, seed, val_fold=val_fold)
+    val_regions = sorted(val_df["region"].astype(str).unique()) if "region" in val_df.columns else []
+    print(f"Train tiles: {len(train_df)} | Val tiles: {len(val_df)} | Val regions: {val_regions}")
 
-    train_ds = GeoSegmentationDataset(train_df, image_size=IMAGE_SIZE, is_train=True)
-    val_ds = GeoSegmentationDataset(val_df, image_size=IMAGE_SIZE, is_train=False)
+    train_ds = GeoSegmentationDataset(train_df, image_size=image_size, ignore_index=ignore_index, is_train=True)
+    val_ds = GeoSegmentationDataset(val_df, image_size=image_size, ignore_index=ignore_index, is_train=False)
 
     train_loader = DataLoader(
-        train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, pin_memory=True, drop_last=True
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=True
     )
     val_loader = DataLoader(
-        val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True
     )
 
-    processor = AutoImageProcessor.from_pretrained(MODEL_NAME)
+    processor = AutoImageProcessor.from_pretrained(model_name)
     model = SegformerForSemanticSegmentation.from_pretrained(
-        MODEL_NAME,
-        num_labels=NUM_CLASSES,
-        id2label=CLASS_NAMES,
-        label2id={v: k for k, v in CLASS_NAMES.items()},
+        model_name,
+        num_labels=num_classes,
+        id2label=class_names,
+        label2id={v: k for k, v in class_names.items()},
         ignore_mismatched_sizes=True,
     ).to(device)
 
-    criterion = CombinedSegLoss(NUM_CLASSES, CLASS_WEIGHTS, DICE_WEIGHT, IGNORE_INDEX).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    criterion = CombinedSegLoss(num_classes, class_weights, dice_weight, ignore_index).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    total_steps = max(1, EPOCHS * len(train_loader))
+    total_steps = max(1, epochs * len(train_loader))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=lambda step: max(0.05, 0.5 * (1.0 + math.cos(math.pi * step / total_steps)))
+        optimizer, lr_lambda=lambda step: max(min_lr_ratio, 0.5 * (1.0 + math.cos(math.pi * step / total_steps)))
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(USE_AMP and device.type == "cuda"))
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and device.type == "cuda"))
 
     best_miou = -1.0
+    best_record = None
     history = []
 
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, epochs + 1):
         model.train()
         running_loss = 0.0
 
@@ -270,14 +343,16 @@ def main():
             labels = labels.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=(USE_AMP and device.type == "cuda")):
+            with torch.amp.autocast(
+                device_type=device.type, dtype=torch.float16, enabled=(use_amp and device.type == "cuda")
+            ):
                 outputs = model(pixel_values=pixel_values)
                 logits = F.interpolate(outputs.logits, size=labels.shape[-2:], mode="bilinear", align_corners=False)
                 loss = criterion(logits, labels)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
@@ -285,25 +360,36 @@ def main():
             running_loss += float(loss.item())
 
         avg_loss = running_loss / max(1, len(train_loader))
-        val_miou, per_class_iou = evaluate(model, val_loader, device, NUM_CLASSES, IGNORE_INDEX)
+        val_miou, per_class_iou, val_f1, per_class_f1 = evaluate(
+            model, val_loader, device, num_classes, ignore_index, class_names
+        )
 
         record = {
             "epoch": epoch,
             "train_loss": round(avg_loss, 4),
             "val_miou": round(val_miou, 4),
+            "val_macro_f1": round(val_f1, 4),
             "per_class_iou": per_class_iou,
+            "per_class_f1": per_class_f1,
         }
         history.append(record)
-        print(f"Epoch {epoch:02d}/{EPOCHS} | loss={avg_loss:.4f} | val_mIoU={val_miou:.4f} | IoU={per_class_iou}")
+        print(
+            f"Epoch {epoch:02d}/{epochs} | loss={avg_loss:.4f} | "
+            f"val_mIoU={val_miou:.4f} | val_F1={val_f1:.4f} | IoU={per_class_iou}"
+        )
 
         if val_miou > best_miou:
             best_miou = val_miou
-            model.save_pretrained(OUTPUT_DIR)
-            processor.save_pretrained(OUTPUT_DIR)
+            best_record = record
+            model.save_pretrained(output_dir)
+            processor.save_pretrained(output_dir)
 
-    with open(OUTPUT_DIR / "training_history.json", "w") as f:
+    with open(output_dir / "training_history.json", "w", encoding="utf-8") as f:
         json.dump(history, f, indent=2)
-    print(f"Done. Best val mIoU: {best_miou:.4f} | Saved to {OUTPUT_DIR}")
+    if best_record is not None:
+        with open(output_dir / "best_metrics.json", "w", encoding="utf-8") as f:
+            json.dump(best_record, f, indent=2)
+    print(f"Done. Best val mIoU: {best_miou:.4f} | Saved to {output_dir}")
 
 
 if __name__ == "__main__":

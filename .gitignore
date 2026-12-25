@@ -2,6 +2,8 @@ data/
 weights/
 checkpoints/
 reports/*.geojson
+reports/*.gpkg
+*.gpkg
 *.tif
 *.tiff
 *.pth
